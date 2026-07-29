@@ -29,7 +29,7 @@ void *download_range(void *arg) {
         if (SSL_connect(ssl) <= 0) return NULL;
     }
 
-    char req[1024];
+    char req[2048];
     snprintf(req, sizeof(req),
         "GET %s HTTP/1.1\r\n"
         "Host: %s\r\n"
@@ -50,21 +50,16 @@ void *download_range(void *arg) {
                            : read(sock, buf, sizeof(buf))) > 0) {
 
         if (!header_done) {
+            if (hlen + n >= MAX_HEADER) {
+                n = MAX_HEADER - hlen - 1;
+                if (n <= 0) {
+                    fprintf(stderr, "Response header too large.\n");
+                    break;
+                }
+            }
             memcpy(header + hlen, buf, n);
             hlen += n;
-            header[hlen] = 0;
-
-            char *body = strstr(header, "\r\n\r\n");
-            if (!body) continue;
-
-            body += 4;
-            int blen = hlen - (body - header);
-
-            if (blen > 0) {
-                pwrite(d->fd, body, blen, offset);
-                offset += blen;
-                atomic_fetch_add(&downloaded, blen);
-            }
+            header[hlen] = '\0';
             header_done = 1;
             continue;
         }

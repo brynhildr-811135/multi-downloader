@@ -21,42 +21,44 @@
 * **OpenSSL** 实现 TLS
 * 多线程并行下载（pthread）
 * 支持 `Accept-Ranges`
+* **自动检测最佳线程数**（基于文件大小和服务器能力）
+* 支持 **HTTP 重定向**（301/302/307/308）
 * 实时进度显示：
 
   * 下载进度 %
   * 实时速度 (MB/s)
   * 已用时间
   * 预计剩余时间 (ETA)
-* 自动获取文件大小（HEAD 请求）
+* 自动获取文件大小及 Range 支持（HEAD 请求）
 * 自动预分配文件空间（`ftruncate`）
 * 模块化结构（core / headers）
 
 ---
 
-### 🧵 线程工作原理说明
+### 🧵 线程工作原理
 
-假设文件大小是 **1GB**，线程数为 **8**：
+假设文件大小是 **1GB**，程序自动检测到 **16 个线程**（默认最大值）：
 
-* 文件被平均分成 8 个区块
+* 文件被平均分成 16 个区块
 * 每个线程负责一个独立的字节区间，例如：
 
 ```
-Thread 1 → bytes 0 - 134217727
-Thread 2 → bytes 134217728 - 268435455
-Thread 3 → bytes 268435456 - 402653183
+Thread 1  → bytes 0 - 67108863
+Thread 2  → bytes 67108864 - 134217727
 ...
+Thread 16 → bytes 1006632960 - 1073741823
 ```
 
 每个线程：
-
 1. 建立独立的 TCP / TLS 连接
 2. 发送带 `Range` 头的 HTTP GET 请求
 3. 只下载自己负责的字节区间
-4. 使用 `pwrite()` 写入文件的正确位置
+4. 使用 `pwrite()` 直接写入文件正确位置
 
-所有线程并行工作，**最终组成一个完整文件**。
+所有线程并行工作，**最终组合成一个完整文件**。
 
-> ⚠️ 如果服务器已经提供很高的单连接速度，增加线程数不会显著提升速度。
+> 线程数根据文件大小自动计算（每 **1 MB** 一个线程，最多 **16** 个）。  
+> 也可以手动指定：`./out/downloader <url> <输出文件> <线程数>`
 
 ---
 
@@ -65,8 +67,11 @@ Thread 3 → bytes 268435456 - 402653183
 #### 依赖
 
 ```bash
-sudo pacman -S openssl gcc make   # Arch
-sudo apt install build-essential libssl-dev  # Debian/Ubuntu
+# Arch
+sudo pacman -S gcc make openssl
+
+# Debian/Ubuntu
+sudo apt install build-essential libssl-dev
 ```
 
 #### 编译
@@ -86,12 +91,20 @@ out/downloader
 ### ▶️ 使用方法
 
 ```bash
-./out/downloader <url> <output_file> <threads>
+# 自动检测线程数（推荐）
+./out/downloader <url> <输出文件>
+
+# 手动指定线程数
+./out/downloader <url> <输出文件> <线程数>
 ```
 
 示例：
 
 ```bash
+# 自动检测
+./out/downloader https://speedtest.tele2.net/1GB.zip test.zip
+
+# 手动 8 线程
 ./out/downloader https://speedtest.tele2.net/1GB.zip test.zip 8
 ```
 
@@ -99,12 +112,9 @@ out/downloader
 
 ### ⚠️ 注意事项
 
-* 并非所有服务器都允许多线程 Range 下载
-* 使用过多线程可能导致：
-
-  * 服务器限速
-  * IP 暂时封禁
-* 推荐线程数：**4 ~ 8**
+* 并非所有服务器都允许 Range 下载（程序会自动退回单线程）
+* 使用过多线程可能导致服务器限速或临时封禁 IP
+* 自动模式下，推荐线程数会根据文件大小自动调整（上限 16）
 
 ---
 
@@ -137,7 +147,7 @@ out/downloader
 
 This is a **multi-threaded HTTP/HTTPS downloader written in C**, similar in behavior to **IDM / DAP**.
 
-It works by splitting a file into multiple byte ranges and downloading them **in parallel using multiple threads**, which can significantly improve download speed on servers that limit single connections.
+It splits a file into multiple byte ranges and downloads them **in parallel using multiple threads**, which can dramatically improve download speed on servers that limit single connections.
 
 > ⚠️ Current status: **Linux Only (For Now)**
 
@@ -150,13 +160,15 @@ It works by splitting a file into multiple byte ranges and downloading them **in
 * TLS via **OpenSSL**
 * Multi-threaded downloading (pthread)
 * HTTP `Range` support
+* **Automatic thread count detection** (based on file size & server support)
+* **HTTP redirect handling** (301/302/307/308)
 * Real-time progress display:
 
   * Percentage
   * Download speed (MB/s)
   * Elapsed time
   * ETA
-* Automatic file size detection (HEAD request)
+* Automatic file size & range support detection (HEAD request)
 * Pre-allocated output file (`ftruncate`)
 * Modular codebase (core / headers)
 
@@ -165,20 +177,19 @@ It works by splitting a file into multiple byte ranges and downloading them **in
 ### 🧵 How Threads Work
 
 Example:
-File size = **1GB**, Threads = **8**
+File size = **1 GB**, auto-detected threads = **16** (default max)
 
-* The file is split into 8 equal chunks
+* The file is split into 16 equal chunks
 * Each thread downloads a specific byte range:
 
 ```
-Thread 1 → bytes 0 - 134217727
-Thread 2 → bytes 134217728 - 268435455
-Thread 3 → bytes 268435456 - 402653183
+Thread 1  → bytes 0 - 67108863
+Thread 2  → bytes 67108864 - 134217727
 ...
+Thread 16 → bytes 1006632960 - 1073741823
 ```
 
 Each thread:
-
 1. Opens its own TCP/TLS connection
 2. Sends an HTTP GET request with a `Range` header
 3. Downloads only its assigned byte range
@@ -186,7 +197,8 @@ Each thread:
 
 All threads run concurrently and **assemble the final file without locking**.
 
-> ⚠️ Increasing thread count does not help if the server already provides high single-connection bandwidth.
+> Threads are automatically calculated (1 thread per **~1 MB**, capped at **16**).  
+> You can still override: `./out/downloader <url> <output> <threads>`
 
 ---
 
@@ -195,8 +207,10 @@ All threads run concurrently and **assemble the final file without locking**.
 #### Dependencies
 
 ```bash
+# Debian/Ubuntu
 sudo apt install build-essential libssl-dev
-# or
+
+# Arch
 sudo pacman -S gcc make openssl
 ```
 
@@ -217,12 +231,20 @@ out/downloader
 ### ▶️ Usage
 
 ```bash
+# Auto-detect threads (recommended)
+./out/downloader <url> <output_file>
+
+# Manual thread count
 ./out/downloader <url> <output_file> <threads>
 ```
 
 Example:
 
 ```bash
+# Auto
+./out/downloader https://speedtest.tele2.net/1GB.zip test.zip
+
+# Manual 8 threads
 ./out/downloader https://speedtest.tele2.net/1GB.zip test.zip 8
 ```
 
@@ -230,26 +252,26 @@ Example:
 
 ### ⚠️ Notes
 
-* Not all servers allow multi-range downloads
-* Too many threads may trigger:
-
-  * Server throttling
-  * Temporary IP blocking
-* Recommended thread count: **4 ~ 8**
+* Not all servers allow Range requests – the program falls back to single thread automatically.
+* Too many threads may trigger server throttling or temporary IP bans.
+* In auto mode, thread count scales with file size (max 16 by default).
 
 ---
 
 ### 🚧 Future Improvements
 
-* Resume support (`.part`)
-* Dynamic thread scaling
-* Retry per chunk
-* Checksum verification
+* Resume support (`.part` files)
+* Per-chunk retry on failure
+* Checksum verification (MD5/SHA)
 * HTTP/2 support
+* More advanced dynamic thread adjustment during download
 
 ---
 
 ### 🧠 Final Note
 
-This project is a **real networking MVP**, not a toy example.
+This project is a **real networking MVP**, not a toy example.  
 It demonstrates low-level networking, TLS, concurrency, and performance-oriented file I/O.
+
+With recent updates, it now **automatically adapts** to the server and file size, making it even easier to use.  
+Enjoy fast downloads!

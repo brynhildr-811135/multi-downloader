@@ -5,6 +5,7 @@
 #define BUF_SIZE 16384
 #define MAX_HEADER 16384
 #define MAX_REDIRECTS 5
+#define MAX_THREADS 16
 
 /* ---------- colors ---------- */
 #define C_RESET  "\033[0m"

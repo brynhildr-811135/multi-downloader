@@ -15,14 +15,13 @@
 #include "headers/config.h"
 
 int main(int argc, char **argv) {
-    if (argc != 4) {
-        fprintf(stderr, "Usage: %s <url> <output> <threads>\n", argv[0]);
+    if (argc < 3 || argc > 4) {
+        fprintf(stderr, "Usage: %s <url> <output> [threads]\n", argv[0]);
         return 1;
     }
 
     char host[256], path[1024];
     int port, ssl;
-
     if (parse_url(argv[1], host, path, &port, &ssl) != 0) {
         fprintf(stderr, "Invalid URL\n");
         return 1;
@@ -31,18 +30,46 @@ int main(int argc, char **argv) {
     SSL_library_init();
     SSL_load_error_strings();
 
-    total_size = get_file_size(host, path, port, ssl);
-    if (total_size <= 0) {
-        fprintf(stderr, "Failed to get file size\n");
+    file_info_t info = get_file_info(host, path, port, ssl);
+    if (info.size <= 0) {
+        fprintf(stderr, "Failed to get file size or file is empty.\n");
+        return 1;
+    }
+    total_size = info.size;   // global
+    printf("File size: %lld bytes, Range support: %s\n",
+           total_size, info.ranges_supported ? "yes" : "no");
+
+    int fd = open(argv[2], O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd < 0) {
+        perror("open");
+        return 1;
+    }
+    if (ftruncate(fd, total_size) == -1) {
+        perror("ftruncate");
+        close(fd);
         return 1;
     }
 
-    printf("File size: %lld bytes\n", total_size);
+    int threads;
+    if (argc == 4) {
+        threads = atoi(argv[3]);
+        if (threads <= 0) {
+            fprintf(stderr, "Thread count must be positive.\n");
+            return 1;
+        }
+    } else {
+        if (!info.ranges_supported) {
+            printf("Server doesn't support partial downloads, using 1 thread.\n");
+            threads = 1;
+        } else {
+            const long long MIN_CHUNK = 1024 * 1024; // 1 MB
+            threads = (int)(total_size / MIN_CHUNK);
+            if (threads < 1) threads = 1;
+            if (threads > MAX_THREADS) threads = MAX_THREADS; // defined in config.h
+            printf("Auto-detected %d threads (chunk ~1 MB).\n", threads);
+        }
+    }
 
-    int fd = open(argv[2], O_CREAT | O_WRONLY | O_TRUNC, 0644);
-    ftruncate(fd, total_size);
-
-    int threads = atoi(argv[3]);
     pthread_t tid[threads], prog;
     thread_data_t data[threads];
 
