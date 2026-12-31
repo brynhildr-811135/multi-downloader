@@ -1,126 +1,158 @@
 #include <stdio.h>
 #include <string.h>
-#include <unistd.h>
 #include <stdlib.h>
-#include <strings.h>
-
-#include <openssl/ssl.h>
 
 #include "../headers/http.h"
-#include "../headers/tcp.h"
-#include "../headers/config.h"
-#include "../headers/util.h"
 
-int read_http_header(int sock, SSL *ssl, int use_ssl, char *out, int max) {
-    int len = 0, n;
-    while (len < max - 1) {
-        n = use_ssl ? SSL_read(ssl, out + len, max - len - 1)
-                    : read(sock, out + len, max - len - 1);
-        if (n <= 0) break;
+static int ieq_n(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x += 32;
+        if (y >= 'A' && y <= 'Z') y += 32;
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
+static int header_value(const char *head, const char *name, char *out, size_t max) {
+    size_t n = strlen(name);
+    out[0] = '\0';
+    for (const char *line = strstr(head, "\r\n"); line; line = strstr(line, "\r\n")) {
+        line += 2;
+        if (strlen(line) <= n || !ieq_n(line, name, n) || line[n] != ':') continue;
+        const char *v = line + n + 1;
+        while (*v == ' ' || *v == '\t') v++;
+        size_t len = strcspn(v, "\r\n");
+        while (len > 0 && (v[len - 1] == ' ' || v[len - 1] == '\t')) len--;
+        if (len >= max) return 0;
+        memcpy(out, v, len);
+        out[len] = '\0';
+        return 1;
+    }
+    return 0;
+}
+
+static long long parse_ll(const char *s) {
+    char *end;
+    long long v = strtoll(s, &end, 10);
+    return (end == s || v < 0) ? -1 : v;
+}
+
+static int read_response(conn_t *c, response_t *r) {
+    int len = 0;
+    char *end = NULL;
+    while (!end) {
+        if (len >= MAX_HEADER - 1) return -1;
+        int n = conn_read(c, r->buf + len, MAX_HEADER - 1 - len);
+        if (n <= 0) return -1;
         len += n;
-        out[len] = 0;
-        if (strstr(out, "\r\n\r\n"))
-            return len;
-    }
-    return -1;
-}
-
-void dump_http_header(const char *title, const char *header) {
-    fprintf(stderr,
-        "\n%s========== %s ==========%s\n%s%s================================\n",
-        C_YELLOW, title, C_RESET,
-        header,
-        C_YELLOW
-    );
-}
-
-static file_info_t get_file_info_internal(
-    const char *host, const char *path, int port, int use_ssl, int depth)
-{
-    file_info_t info = { -1, 0 };
-    if (depth > MAX_REDIRECTS) return info;
-
-    int sock = connect_tcp(host, port);
-    if (sock < 0) return info;
-
-    SSL_CTX *ctx = NULL;
-    SSL *ssl = NULL;
-
-    if (use_ssl) {
-        ctx = SSL_CTX_new(TLS_client_method());
-        ssl = SSL_new(ctx);
-        SSL_set_tlsext_host_name(ssl, host);
-        SSL_set_fd(ssl, sock);
-        if (SSL_connect(ssl) <= 0) goto cleanup;
+        r->buf[len] = '\0';
+        end = strstr(r->buf, "\r\n\r\n");
     }
 
-    char req[1024];
-    snprintf(req, sizeof(req),
-        "HEAD %s HTTP/1.1\r\n"
-        "Host: %s\r\n"
-        "User-Agent: multi-downloader\r\n"
-        "Accept: */*\r\n"
-        "Connection: close\r\n\r\n",
-        path, host);
+    r->body_off = (int)(end + 4 - r->buf);
+    r->body_len = len - r->body_off;
+    end[2] = '\0';
 
-    if (use_ssl)
-        SSL_write(ssl, req, strlen(req));
-    else
-        write(sock, req, strlen(req));
+    if (sscanf(r->buf, "HTTP/%*s %d", &r->status) != 1) return -1;
 
-    char header[MAX_HEADER];
-    if (read_http_header(sock, ssl, use_ssl, header, sizeof(header)) < 0)
-        goto cleanup;
+    char v[128];
+    r->content_length = header_value(r->buf, "Content-Length", v, sizeof(v))
+    ? parse_ll(v) : -1;
+    r->range_start = r->range_total = -1;
+    if (header_value(r->buf, "Content-Range", v, sizeof(v)) && ieq_n(v, "bytes ", 6)) {
+        r->range_start = parse_ll(v + 6);
+        const char *slash = strchr(v, '/');
+        if (slash) r->range_total = parse_ll(slash + 1);
+    }
+    r->chunked = header_value(r->buf, "Transfer-Encoding", v, sizeof(v));
+    header_value(r->buf, "ETag", r->etag, sizeof(r->etag));
+    header_value(r->buf, "Last-Modified", r->last_modified, sizeof(r->last_modified));
+    header_value(r->buf, "Location", r->location, sizeof(r->location));
+    return 0;
+}
 
-    dump_http_header("HEAD RESPONSE", header);
+int http_get(conn_t *c, const url_t *u, long long start, long long end,
+             const char *if_range, int insecure, response_t *r,
+             char *err, int errlen) {
+    char host[300], extra[400] = "", req[MAX_URL + 1024];
+    int v6 = strchr(u->host, ':') != NULL;
+    int def = u->port == (u->use_ssl ? 443 : 80);
 
-    int status = 0;
-    char *first_line_end = strstr(header, "\r\n");
-    if (first_line_end) {
-        if (sscanf(header, "HTTP/%*s %d", &status) == 1) {
-            if (status == 301 || status == 302 || status == 307 || status == 308) {
-                char *loc = strcasestr(header, "Location:");
-                if (loc) {
-                    loc += 9;
-                    while (*loc == ' ') loc++;
-                    char new_url[1024];
-                    int i = 0;
-                    while (loc[i] && loc[i] != '\r' && loc[i] != '\n' && i < 1023) {
-                        new_url[i] = loc[i];
-                        i++;
-                    }
-                    new_url[i] = '\0';
+    int n = snprintf(host, sizeof(host), "%s%s%s", v6 ? "[" : "", u->host, v6 ? "]" : "");
+    if (!def) snprintf(host + n, sizeof(host) - n, ":%d", u->port);
 
-                    char new_host[256], new_path[1024];
-                    int new_port, new_ssl;
-                    if (parse_url(new_url, new_host, new_path, &new_port, &new_ssl) == 0) {
-                        if (use_ssl) { SSL_free(ssl); SSL_CTX_free(ctx); }
-                        close(sock);
-                        return get_file_info_internal(new_host, new_path, new_port, new_ssl, depth+1);
-                    }
-                }
-            }
+    if (start >= 0) {
+        n = snprintf(extra, sizeof(extra), "Range: bytes=%lld-%lld\r\n", start, end);
+        if (if_range && *if_range)
+            snprintf(extra + n, sizeof(extra) - n, "If-Range: %s\r\n", if_range);
+    }
+
+    n = snprintf(req, sizeof(req),
+                 "GET %s HTTP/1.1\r\n"
+                 "Host: %s\r\n"
+                 "User-Agent: multi-downloader\r\n"
+                 "Accept: */*\r\n"
+                 "Accept-Encoding: identity\r\n"
+                 "%s"
+                 "Connection: close\r\n\r\n",
+                 u->path, host, extra);
+
+    if (conn_open(c, u, insecure, err, errlen) != 0) return -1;
+    if (conn_write_all(c, req, n) != 0 || read_response(c, r) != 0) {
+        conn_close(c);
+        return -1;
+    }
+    return 0;
+}
+
+int get_file_info(const url_t *u, int insecure, file_info_t *info,
+                char *err, int errlen) {
+    url_t cur = *u;
+
+    for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+        conn_t c;
+        response_t r;
+        if (errlen > 0) err[0] = '\0';
+        if (http_get(&c, &cur, 0, 0, NULL, insecure, &r, err, errlen) != 0) {
+            if (!err[0]) snprintf(err, errlen, "Could not get a response from %s.", cur.host);
+            return -1;
         }
+        conn_close(&c);
+
+        if (r.status == 301 || r.status == 302 || r.status == 303 ||
+            r.status == 307 || r.status == 308) {
+            url_t next;
+        if (!r.location[0] || resolve_redirect(&cur, r.location, &next) != 0) {
+            snprintf(err, errlen, "Invalid redirect.");
+            return -1;
+        }
+        if (cur.use_ssl && !next.use_ssl) {
+            snprintf(err, errlen, "Refusing redirect from HTTPS to HTTP.");
+            return -1;
+        }
+        cur = next;
+        continue;
+            }
+
+            if (r.status == 206 && r.range_total > 0) {
+                info->size = r.range_total;
+                info->ranges_supported = 1;
+            } else if (r.status == 200 && !r.chunked && r.content_length > 0) {
+                info->size = r.content_length;
+                info->ranges_supported = 0;
+            } else {
+                snprintf(err, errlen, "Server answered %d without a usable file size.", r.status);
+                return -1;
+            }
+
+            const char *val = (r.etag[0] && strncmp(r.etag, "W/", 2) != 0)
+            ? r.etag : r.last_modified;
+            snprintf(info->validator, sizeof(info->validator), "%s", val);
+            info->url = cur;
+            return 0;
     }
 
-    // Content-Length
-    char *cl = strcasestr(header, "Content-Length:");
-    if (cl) {
-        if (sscanf(cl, "Content-Length: %lld", &info.size) != 1)
-            info.size = -1;
-    }
-
-    // Accept-Ranges: bytes
-    char *ar = strcasestr(header, "Accept-Ranges:");
-    if (ar && strstr(ar, "bytes") != NULL)
-        info.ranges_supported = 1;
-
-cleanup:
-    if (use_ssl) { SSL_free(ssl); SSL_CTX_free(ctx); }
-    close(sock);
-    return info;
-}
-
-file_info_t get_file_info(const char *host, const char *path, int port, int ssl) {
-    return get_file_info_internal(host, path, port, ssl, 0);
+    snprintf(err, errlen, "Too many redirects.");
+    return -1;
 }

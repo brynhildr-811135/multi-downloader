@@ -29,9 +29,13 @@
   * 实时速度 (MB/s)
   * 已用时间
   * 预计剩余时间 (ETA)
-* 自动获取文件大小及 Range 支持（HEAD 请求）
+* 自动获取文件大小及 Range 支持（1 字节 GET 请求）
 * 自动预分配文件空间（`ftruncate`）
 * 模块化结构（core / headers）
+* **GUI 支持多个下载同时进行**（Nuklear + SDL3）
+* **每个下载独立暂停 / 恢复 / 重试 / 删除**
+* **会话持久化**：重启 GUI 后自动恢复未完成的下载列表
+* **删除时清理 `.part` 和 `.part.meta` 文件**
 
 ---
 
@@ -118,23 +122,63 @@ out/downloader
 
 ---
 
+### 🔁 断点续传与校验
+
+* 下载中的数据保存在 `<输出文件>.part`，状态保存在 `.part.meta`
+* 中断后（Ctrl+C、断网、进程被杀），重新运行相同命令即可续传
+* 仅当 URL、文件大小和 ETag / Last-Modified 未变化时续传；续传时沿用原线程数
+* 每个区块失败后自动重试
+* `--sha256 <hex>` 校验结果；`--insecure` 关闭 TLS 证书验证（不推荐）
+
+---
+
+### 🖥 图形界面（可选）
+
+基于 Nuklear + SDL3。命令行版本不依赖 SDL。
+
+```bash
+sudo pacman -S sdl3     # Arch
+make gui
+./out/downloader-gui [url] [输出文件]
+```
+
+GUI 支持：
+
+* **多个下载同时进行**，列表形式展示
+* 每个任务独立显示进度、速度、ETA 和分片进度
+* **暂停 / 恢复 / 重试 / 删除**按钮
+* **会话持久化**：关闭后重新打开，未完成的下载会自动恢复
+* **删除会清理** `<输出文件>`、`<输出文件>.part` 和 `<输出文件>.part.meta`
+
+“Browse...” 按钮需要 `xdg-desktop-portal`（带后端）或 `zenity`；也可以直接手动输入路径。
+
+---
+
 ### 📦 项目结构
 
 ```text
 .
 ├── core/
-│   ├── tcp.c
+│   ├── engine.c
+│   ├── platform.c
+│   ├── net.c
+│   ├── state.c
 │   ├── http.c
 │   ├── downloader.c
-│   ├── progress.c
 │   └── util.c
 ├── headers/
-│   ├── tcp.h
+│   ├── engine.h
+│   ├── job.h
+│   ├── platform.h
+│   ├── net.h
+│   ├── state.h
 │   ├── http.h
-│   ├── downloader.h
-│   ├── progress.h
 │   └── config.h
 ├── main.c
+├── gui/
+│   └── gui.c
+├── third_party/nuklear/
+├── tests/
 ├── Makefile
 └── out/
 ```
@@ -168,9 +212,14 @@ It splits a file into multiple byte ranges and downloads them **in parallel usin
   * Download speed (MB/s)
   * Elapsed time
   * ETA
-* Automatic file size & range support detection (HEAD request)
+* Automatic file size & range support detection (1-byte ranged GET)
 * Pre-allocated output file (`ftruncate`)
+* Resume, per-chunk retry and SHA-256 verification
 * Modular codebase (core / headers)
+* **GUI with multiple simultaneous downloads** (Nuklear + SDL3)
+* **Per-download Pause / Resume / Retry / Delete**
+* **Session persistence**: unfinished downloads are restored after reopening the GUI
+* **Delete cleans up `.part` and `.part.meta` files**
 
 ---
 
@@ -258,13 +307,48 @@ Example:
 
 ---
 
+### 🔁 Resume, Retry and Verification
+
+* Data goes to `<output>.part`; progress is kept in `<output>.part.meta`
+* After an interruption (Ctrl+C, network loss, killed process), run the same command again
+* It only resumes if URL, size and ETag / Last-Modified still match; the original thread count is reused
+* Each chunk is retried automatically
+* `--sha256 <hex>` verifies the result
+* TLS certificates are verified; `--insecure` disables that (not recommended)
+* `make test` runs the end-to-end tests (needs Python 3 and the `openssl` command)
+
+---
+
+### 🖥 GUI (optional)
+
+Built with Nuklear (vendored in `third_party/`) and SDL3. The CLI does not depend on SDL.
+
+```bash
+sudo pacman -S sdl3     # Arch
+make gui
+./out/downloader-gui [url] [output]
+```
+
+The GUI supports:
+
+* **Multiple simultaneous downloads** in a scrollable list
+* Per-download progress, speed, ETA and per-part progress
+* **Pause / Resume / Retry / Delete** buttons
+* **Session persistence**: unfinished downloads are restored after reopening the GUI
+* **Delete cleans up** `<output>`, `<output>.part` and `<output>.part.meta`
+
+The "Browse..." button needs `xdg-desktop-portal` (with a backend) or `zenity`; you can always type the path.
+
+Both front ends use the engine in `headers/engine.h`: `dl_start`, `dl_poll`, `dl_cancel`, `dl_free`.
+
+---
+
 ### 🚧 Future Improvements
 
-* Resume support (`.part` files)
-* Per-chunk retry on failure
-* Checksum verification (MD5/SHA)
+* Build and test on Windows (the code path in `core/platform.c` has never been compiled)
+* Chunked responses of unknown size
+* Dynamic re-splitting of slow chunks
 * HTTP/2 support
-* More advanced dynamic thread adjustment during download
 
 ---
 
